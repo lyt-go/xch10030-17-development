@@ -35,13 +35,31 @@ class Store:
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            token = self.active.set((db, [module], {module: records}))
             try:
                 yield
                 db.execute(
                     "UPDATE modules SET records=? WHERE name=?",
                     (json.dumps(records, ensure_ascii=False), module),
                 )
+            finally:
+                self.active.reset(token)
+
+    @contextmanager
+    def edit_many(self, modules):
+        """跨模块事务：一次写事务内同时提交多个模块的记录，保证导入/撤回/选择的原子性。"""
+        names = list(dict.fromkeys(modules))
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            snapshots = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, names, snapshots))
+            try:
+                yield
+                for name in names:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(snapshots[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +76,8 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, names, snapshots = active
+            return snapshots[module] if module in snapshots else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
